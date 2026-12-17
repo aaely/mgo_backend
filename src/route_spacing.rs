@@ -27,6 +27,8 @@ pub struct NearbyDelivery {
     pub source:       String,
     #[serde(rename = "loadNum")]
     pub load_num:     String,
+    /// Trailer 1 of the delivery; blank when the source has none recorded
+    pub trailer:      String,
     pub date:         String,
     pub time:         String,
     #[serde(rename = "minutesApart")]
@@ -42,13 +44,22 @@ fn parse_at(date: &str, time: &str) -> Option<NaiveDateTime> {
     Some(date.and_time(NaiveTime::from_hms_opt(h, m, 0)?))
 }
 
+/// One delivery read from the route query, before its distance is known.
+struct Candidate {
+    source:   String,
+    load_num: String,
+    trailer:  String,
+    date:     String,
+    time:     String,
+}
+
 /// Deliveries less than `window` minutes either side of `at`, closest first.
-fn within(at: NaiveDateTime, window: i64, rows: Vec<(String, String, String, String)>) -> Vec<NearbyDelivery> {
+fn within(at: NaiveDateTime, window: i64, rows: Vec<Candidate>) -> Vec<NearbyDelivery> {
     let mut near: Vec<NearbyDelivery> = rows.into_iter()
-        .filter_map(|(source, load_num, date, time)| {
+        .filter_map(|Candidate { source, load_num, trailer, date, time }| {
             let other = parse_at(&date, &time)?;
             let minutes_apart = (other - at).num_minutes().abs();
-            (minutes_apart < window).then_some(NearbyDelivery { source, load_num, date, time, minutes_apart })
+            (minutes_apart < window).then_some(NearbyDelivery { source, load_num, trailer, date, time, minutes_apart })
         })
         .collect();
     near.sort_by(|a, b| a.minutes_apart.cmp(&b.minutes_apart).then(a.load_num.cmp(&b.load_num)));
@@ -102,17 +113,17 @@ pub async fn route_deliveries_near(
         OPTIONAL MATCH (x:ExceptionLogEntry {loadNum: l.load_no})
         OPTIONAL MATCH (y:DyCommLogEntry {loadNum: l.load_no})
         WITH l, x, y WHERE x IS NULL AND y IS NULL
-        RETURN 'LMS' AS source, l.load_no AS loadNum,
+        RETURN 'LMS' AS source, l.load_no AS loadNum, l.trailer AS trailer,
                substring(l.schedule_arrival_time, 0, 10) AS date,
                substring(l.schedule_arrival_time, 11, 5) AS time
         UNION ALL
         MATCH (e:ExceptionLogEntry)
         WHERE toUpper(trim(e.route)) = $route AND e.newDate IN $days AND NOT e.loadNum IN $exclude
-        RETURN 'Exception Log' AS source, e.loadNum AS loadNum, e.newDate AS date, e.newTime AS time
+        RETURN 'Exception Log' AS source, e.loadNum AS loadNum, e.trailer1 AS trailer, e.newDate AS date, e.newTime AS time
         UNION ALL
         MATCH (d:DyCommLogEntry)
         WHERE toUpper(trim(d.route)) = $route AND d.deliveryDate IN $days AND NOT d.loadNum IN $exclude
-        RETURN 'DY Log' AS source, d.loadNum AS loadNum, d.deliveryDate AS date, d.deliveryTime AS time
+        RETURN 'DY Log' AS source, d.loadNum AS loadNum, d.trailer AS trailer, d.deliveryDate AS date, d.deliveryTime AS time
     "#)
     .param("route", route.clone())
     .param("days", days)
@@ -126,12 +137,14 @@ pub async fn route_deliveries_near(
 
     let mut rows = Vec::new();
     while let Ok(Some(row)) = result.next().await {
-        rows.push((
-            row.get::<String>("source").unwrap_or_default(),
-            row.get::<String>("loadNum").unwrap_or_default(),
-            row.get::<String>("date").unwrap_or_default(),
-            row.get::<String>("time").unwrap_or_default(),
-        ));
+        rows.push(Candidate {
+            source:   row.get::<String>("source").unwrap_or_default(),
+            load_num: row.get::<String>("loadNum").unwrap_or_default(),
+            // A null trailer (none recorded) reads as blank
+            trailer:  row.get::<String>("trailer").unwrap_or_default().trim().to_string(),
+            date:     row.get::<String>("date").unwrap_or_default(),
+            time:     row.get::<String>("time").unwrap_or_default(),
+        });
     }
     Ok(Json(within(at, window, rows)))
 }
@@ -140,8 +153,8 @@ pub async fn route_deliveries_near(
 mod tests {
     use super::*;
 
-    fn row(load: &str, date: &str, time: &str) -> (String, String, String, String) {
-        ("LMS".into(), load.into(), date.into(), time.into())
+    fn row(load: &str, date: &str, time: &str) -> Candidate {
+        Candidate { source: "LMS".into(), load_num: load.into(), trailer: String::new(), date: date.into(), time: time.into() }
     }
 
     #[test]
